@@ -14,7 +14,9 @@ To try it from your phone on the same Wi-Fi, open `http://<your-laptop-ip>:3000`
 
 ## Permanent link (Render)
 
-The app is deployed as a free Render web service from this repo (see [render.yaml](render.yaml)). Every push to `main` redeploys automatically.
+**Live at https://pillion.onrender.com**
+
+The app is deployed as a free Render web service from this repo (see [render.yaml](render.yaml)). Render pulls from the public repo URL, so after pushing to `main`, redeploy from the Render dashboard: **pillion → Manual Deploy → Deploy latest commit**.
 
 - **Free tier sleeps after about 15 minutes idle.** The installed app still opens instantly from its cache, but connecting takes up to a minute while the server wakes.
 - **State is in memory**, so every deploy or sleep resets users, rides and ratings. People sign up again automatically when they reopen the app.
