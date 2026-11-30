@@ -8,7 +8,21 @@ services:
     buildCommand: npm install
     startCommand: node server.js
     healthCheckPath: /healthz
-    autoDeploy: true         # every push to main redeploys
+    autoDeploy: true
     envVars:
       - key: NODE_VERSION
         value: "22"
+      - key: NODE_ENV
+        value: production    # hides the in-app demo-bot toggle
+      - key: DEMO_BOTS
+        value: "on"          # simulated riders, labelled "🤖 Demo". Set "off" before a store launch.
+      - key: OTP_PROVIDER
+        value: console       # codes shown on screen. Set "twilio" + the TWILIO_* vars for real SMS.
+      - key: DATABASE_URL    # Supabase → Connect → Session pooler connection string
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_VERIFY_SID
+        sync: false

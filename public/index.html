@@ -46,11 +46,28 @@
       <h1>Pillion</h1>
       <p class="tagline">Ride along with people already riding around the city.<br>Cheap rides for you, fuel money or company for them.</p>
 
-      <div id="obStep1">
+      <!-- Step 1: phone -->
+      <div id="obPhoneStep">
+        <label class="lbl" for="obPhone">Mobile number</label>
+        <div class="phone"><span>+91</span><input class="input" id="obPhone" type="tel" inputmode="numeric" maxlength="10" placeholder="98765 43210" autocomplete="tel-national"></div>
+        <button class="btn primary block" id="obSend">Send code</button>
+        <p class="note">New here or coming back? Same thing: just verify your number.</p>
+      </div>
+
+      <!-- Step 2: code -->
+      <div id="obCodeStep" hidden>
+        <p>Enter the 6-digit code sent to <b id="obPhoneShow"></b> · <button class="btn link" id="obChange" style="padding:0">change</button></p>
+        <input class="input pin-input" id="obOtp" inputmode="numeric" maxlength="6" placeholder="••••••" autocomplete="one-time-code">
+        <p class="note" id="obDemo" hidden></p>
+        <button class="btn primary block" id="obVerify">Verify</button>
+        <button class="btn link block" id="obResend">Resend code</button>
+      </div>
+
+      <!-- Step 3: profile (first time only) -->
+      <div id="obProfileStep" hidden>
+        <p class="muted">Welcome! Tell riders a little about you.</p>
         <label class="lbl" for="obName">Your name</label>
         <input class="input" id="obName" autocomplete="given-name" placeholder="e.g. Teja">
-        <label class="lbl" for="obPhone">Mobile number</label>
-        <div class="phone"><span>+91</span><input class="input" id="obPhone" inputmode="numeric" maxlength="10" placeholder="98765 43210"></div>
         <label class="lbl">Gender <span class="muted">(for same-gender rides)</span></label>
         <div class="chips">
           <button class="chip" data-ob="gender" data-val="F">Woman</button>
@@ -62,14 +79,7 @@
           <button class="chip on" data-ob="vibe" data-val="chatty">💬 Chatty</button>
           <button class="chip" data-ob="vibe" data-val="quiet">🎧 Quiet</button>
         </div>
-        <button class="btn primary block" id="obNext">Continue</button>
-      </div>
-
-      <div id="obStep2" hidden>
-        <p>Enter the OTP sent to <b id="obPhoneShow"></b></p>
-        <input class="input pin-input" id="obOtp" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="one-time-code">
-        <p class="note">Prototype: no SMS is sent. Use <b>1234</b>.</p>
-        <button class="btn primary block" id="obVerify">Verify &amp; start</button>
+        <button class="btn primary block" id="obSave">Start riding</button>
       </div>
     </div>
   </section>

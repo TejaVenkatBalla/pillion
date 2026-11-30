@@ -11,13 +11,11 @@ const initial = (n) => esc((n || '?').trim().charAt(0).toUpperCase());
 
 const isStandalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
-// Installed app: remember the login across launches. In a browser tab: per-tab storage, so two
-// tabs can be two different people while testing.
-const storage = () => (isStandalone ? localStorage : sessionStorage);
+// Login token + small preferences. (To test two people at once, use a second browser or a private window.)
 const store = {
-  get(k) { try { return JSON.parse(storage().getItem(k)); } catch { return null; } },
-  set(k, v) { try { storage().setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
-  del(k) { try { storage().removeItem(k); } catch { /* storage unavailable */ } },
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
+  del(k) { try { localStorage.removeItem(k); } catch { /* storage unavailable */ } },
 };
 
 const GENDER = { M: '♂', F: '♀', O: '⚧' };
@@ -31,7 +29,8 @@ const asPlace = (p) => ({ lat: p.lat, lng: p.lng, label: p.name });
 const roleParam = new URLSearchParams(location.search).get('role'); // from home-screen shortcuts
 
 const S = {
-  profile: store.get('pillion.profile'),
+  token: store.get('pillion.token'),
+  config: { otpDemo: false, demoBots: false, canToggleBots: false },
   role: ['ride', 'roam'].includes(roleParam) ? roleParam : store.get('pillion.role') || 'ride',
   state: null,
   skew: 0,
@@ -40,7 +39,7 @@ const S = {
   es: null,
   quote: null,
   ride: { pickup: null, drop: null, flexMin: 20, genderPref: 'any' },
-  roam: { center: asPlace(PLACES[0]), radiusKm: 5, minutes: 60, mode: 'both', maxDetourKm: 3, genderPref: 'any', spareHelmet: false },
+  roam: { center: asPlace(PLACES[0]), radiusKm: 5, minutes: 60, mode: 'both', maxDetourKm: 3, genderPref: 'any', spareHelmet: false, bike: null, plate: null },
   rating: { stars: 0, tags: new Set() },
 };
 
@@ -84,11 +83,11 @@ $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') clos
 async function api(path, data = {}) {
   const res = await fetch(path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ uid: S.profile?.id, ...data }),
+    headers: { 'content-type': 'application/json', ...(S.token ? { authorization: `Bearer ${S.token}` } : {}) },
+    body: JSON.stringify(data),
   });
   const out = await res.json().catch(() => ({}));
-  if (res.status === 401 && S.profile) await register();
+  if (res.status === 401 && S.token) signOutLocally('Please sign in again.');
   if (!res.ok) throw new Error(out.error || 'Something went wrong.');
   return out;
 }
@@ -97,20 +96,9 @@ async function act(fn) {
   try { await fn(); } catch (e) { toast(e.message, 'error'); }
 }
 
-async function register() {
-  const res = await fetch('/api/register', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(S.profile),
-  });
-  const out = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(out.error || 'Could not sign in.');
-  S.profile.id = out.user.id;
-  store.set('pillion.profile', S.profile);
-  connect();
-}
-
 function connect() {
   S.es?.close();
-  const es = new EventSource(`/api/events?uid=${encodeURIComponent(S.profile.id)}`);
+  const es = new EventSource(`/api/events?token=${encodeURIComponent(S.token)}`);
   S.es = es;
   es.addEventListener('state', (e) => {
     S.state = JSON.parse(e.data);
@@ -118,8 +106,20 @@ function connect() {
     render();
   });
   es.addEventListener('toast', (e) => toast(JSON.parse(e.data).msg));
-  // Server restarted and forgot us: sign in again with the saved profile.
-  es.addEventListener('unknown', () => { es.close(); register().catch((err) => toast(err.message, 'error')); });
+  // Our login is no longer valid (signed out elsewhere, or account deleted).
+  es.addEventListener('unknown', () => { es.close(); signOutLocally('Please sign in again.'); });
+}
+
+function signOutLocally(msg) {
+  S.es?.close();
+  S.es = null;
+  S.token = null;
+  S.state = null;
+  S.viewKey = null;
+  store.del('pillion.token');
+  showOnboardStep('phone');
+  render();
+  if (msg) toast(msg);
 }
 
 // ================================================================ map
@@ -225,7 +225,8 @@ const routeBlock = (a, b, meta = '') => `<div class="route">
   <div class="stop"><span class="dot red"></span>${esc(b.label)}</div>
   ${meta ? `<div class="small muted">${meta}</div>` : ''}</div>`;
 
-const ratingTag = (u) => (u.rating ? `<span class="rating">★ ${u.rating}</span>` : '<span class="pill">New</span>');
+const ratingTag = (u) => (u.rating ? `<span class="rating">★ ${u.rating}</span>` : '<span class="pill">New</span>')
+  + (u.isBot ? ' <span class="pill" title="Simulated user for testing">🤖 Demo</span>' : '');
 
 const personCard = (u, extra) => `<div class="person">
   <div class="avatar">${initial(u.name)}</div>
@@ -337,7 +338,9 @@ const VIEWS = {
   golive: {
     html: () => {
       const R = S.roam;
-      const p = S.profile;
+      const me = S.state.me;
+      if (R.bike == null) R.bike = me.bike || '';
+      if (R.plate == null) R.plate = me.plate || '';
       return `<h2>Go roaming</h2>
         <p class="sub">Out riding anyway? Pick people up along your way.</p>
         <div class="lbl">Roam area</div>
@@ -355,8 +358,8 @@ const VIEWS = {
         <div class="lbl">Who can ride with me</div>
         ${chips('roam', 'genderPref', [['any', 'Anyone'], ['same', 'Same gender only']])}
         <div class="grid2">
-          <div><div class="lbl">Bike</div><input class="input" data-field="bike" value="${esc(p.bike || '')}" placeholder="Honda Shine"></div>
-          <div><div class="lbl">Number plate</div><input class="input" data-field="plate" value="${esc(p.plate || '')}" placeholder="KA 01 AB 1234"></div>
+          <div><div class="lbl">Bike</div><input class="input" data-field="bike" value="${esc(R.bike)}" placeholder="Honda Shine"></div>
+          <div><div class="lbl">Number plate</div><input class="input" data-field="plate" value="${esc(R.plate)}" placeholder="KA 01 AB 1234"></div>
         </div>
         <label class="check"><input type="checkbox" data-field="spareHelmet" ${R.spareHelmet ? 'checked' : ''}> I'm carrying a spare helmet for my pillion</label>
         <button class="btn primary block" data-act="goLive">Go live 🟢</button>`;
@@ -495,12 +498,15 @@ function updateTopbar() {
     b.disabled = locked && b.dataset.role !== S.role;
     b.title = b.disabled ? 'Finish what you’re doing first' : '';
   }
-  $('#profileBtn').textContent = initial(S.profile?.name);
+  $('#profileBtn').textContent = initial(S.state?.me?.name);
 }
 
 function render() {
-  document.body.classList.toggle('signed-out', !S.profile);
-  if (!S.profile) return;
+  // Signed in but never finished the profile (e.g. closed the app at that step): finish it first.
+  const needsProfile = !!(S.token && S.state?.me && !S.state.me.name);
+  if (needsProfile) showOnboardStep('profile');
+  document.body.classList.toggle('signed-out', !S.token || needsProfile);
+  if (!S.token || needsProfile) return;
   const key = currentView();
   const base = key.split(':')[0];
   if (key !== S.viewKey) {
@@ -617,13 +623,15 @@ function openSos() {
 }
 
 function openProfile() {
-  const me = S.state?.me || S.profile;
+  const me = S.state?.me;
+  if (!me) return;
   openModal(`<div class="person" style="border:0;padding:0">
       <div class="avatar">${initial(me.name)}</div>
-      <div class="grow"><b>${esc(me.name)}</b><div class="small muted">+91 ${esc(S.profile.phone)} · ${vibeText(me)}</div></div></div>
+      <div class="grow"><b>${esc(me.name)}</b><div class="small muted">+91 ${esc(me.phone)} · ${vibeText(me)}</div></div></div>
     <div class="stats"><div><b>${me.rides ?? 0}</b><span>rides</span></div><div><b>${me.rating ?? '–'}</b><span>rating</span></div></div>
-    <label class="toggle"><input type="checkbox" id="botsToggle" ${S.state?.demoBots ? 'checked' : ''}>
-      <span><b>Demo bots</b><br><span class="small muted">Simulated roamers and passengers around Bangalore, so you can try every flow alone. Turn off to test two real tabs against each other.</span></span></label>
+    ${S.config.canToggleBots ? `<label class="toggle"><input type="checkbox" id="botsToggle" ${S.state.demoBots ? 'checked' : ''}>
+      <span><b>Demo bots</b><br><span class="small muted">Simulated roamers and passengers (marked 🤖 Demo) so you can try every flow alone. Turn off to test two real people against each other.</span></span></label>`
+    : S.state.demoBots ? '<p class="note">🤖 Riders marked <b>Demo</b> are simulated, so you can try Pillion before many real people join.</p>' : ''}
     <details><summary>How Pillion keeps rides safe</summary><ul>
       <li>Verified phone numbers (ID checks in the real launch)</li>
       <li>Same-gender matching that either side can turn on</li>
@@ -632,17 +640,25 @@ function openProfile() {
       <li>Roamers must carry a spare helmet</li>
       <li>Two-way ratings after every ride</li></ul></details>
     ${!isStandalone ? '<button class="btn primary block" id="installFromProfile">📲 Install on this phone</button>' : ''}
-    <button class="btn ghost block" id="signOut">Sign out</button>`, (card) => {
+    <button class="btn ghost block" id="signOut">Sign out</button>
+    <button class="btn link block" id="deleteAccount" style="color:var(--red)">Delete my account</button>`, (card) => {
     $('#installFromProfile', card)?.addEventListener('click', () => { closeModal(); install(); });
-    $('#botsToggle', card).addEventListener('change', (e) => act(async () => {
+    $('#botsToggle', card)?.addEventListener('change', (e) => act(async () => {
       const out = await api('/api/demo', { bots: e.target.checked });
       toast(out.demoBots ? 'Demo bots on' : 'Demo bots off');
     }));
-    $('#signOut', card).addEventListener('click', () => {
-      store.del('pillion.profile');
-      store.del('pillion.role');
-      S.es?.close();
-      location.reload();
+    $('#signOut', card).addEventListener('click', async () => {
+      closeModal();
+      await api('/api/auth/logout').catch(() => { /* signing out locally anyway */ });
+      signOutLocally('Signed out.');
+    });
+    $('#deleteAccount', card).addEventListener('click', () => {
+      if (!window.confirm('Delete your Pillion account? Your profile, rating and login are removed permanently. This can’t be undone.')) return;
+      act(async () => {
+        await api('/api/account/delete');
+        closeModal();
+        signOutLocally('Your account has been deleted.');
+      });
     });
   });
 }
@@ -654,8 +670,7 @@ const ACTIONS = {
   }),
   cancelRequest: () => act(() => api('/api/request/cancel')),
   goLive: () => act(async () => {
-    store.set('pillion.profile', S.profile);
-    await api('/api/roam/start', { ...S.roam, pos: S.roam.center, bike: S.profile.bike, plate: S.profile.plate });
+    await api('/api/roam/start', { ...S.roam, pos: S.roam.center });
     toast('You’re live! Requests along your route will show up here.');
   }),
   stopRoam: () => act(() => api('/api/roam/stop')),
@@ -728,8 +743,6 @@ sheetEl.addEventListener('input', (e) => {
   if (t.dataset.range) {
     S[t.dataset.scope][t.dataset.range] = Number(t.value);
     onForm(t.dataset.scope);
-  } else if (t.dataset.field === 'bike' || t.dataset.field === 'plate') {
-    S.profile[t.dataset.field] = t.value;
   } else if (t.dataset.field) {
     S.roam[t.dataset.field] = t.type === 'checkbox' ? t.checked : t.value;
   }
@@ -751,40 +764,75 @@ $('#profileBtn').addEventListener('click', openProfile);
 
 // ================================================================ onboarding
 
+function showOnboardStep(step) {
+  $('#obPhoneStep').hidden = step !== 'phone';
+  $('#obCodeStep').hidden = step !== 'code';
+  $('#obProfileStep').hidden = step !== 'profile';
+}
+
 function setupOnboarding() {
   const ob = $('#onboard');
-  const data = { gender: '', vibe: 'chatty' };
+  const data = { phone: '', gender: '', vibe: 'chatty' };
+  let resendAt = 0;
+
   ob.addEventListener('click', (e) => {
     const c = e.target.closest('[data-ob]');
     if (!c) return;
     data[c.dataset.ob] = c.dataset.val;
     for (const b of $$(`[data-ob="${c.dataset.ob}"]`, ob)) b.classList.toggle('on', b === c);
   });
-  $('#obNext').addEventListener('click', () => {
-    const name = $('#obName').value.trim();
+
+  const busy = async (btn, fn) => {
+    btn.disabled = true;
+    try { await fn(); } catch (e) { toast(e.message, 'error'); } finally { btn.disabled = false; }
+  };
+
+  const sendCode = () => busy($('#obSend'), async () => {
     const phone = $('#obPhone').value.replace(/\D/g, '');
-    if (name.length < 2) return toast('Please enter your name.', 'error');
-    if (phone.length !== 10) return toast('Please enter a 10-digit mobile number.', 'error');
-    if (!data.gender) return toast('Please select your gender. It’s used for same-gender ride matching.', 'error');
-    Object.assign(data, { name, phone });
-    $('#obStep1').hidden = true;
-    $('#obStep2').hidden = false;
+    if (!/^[6-9]\d{9}$/.test(phone)) throw new Error('Please enter a valid 10-digit mobile number.');
+    const out = await api('/api/auth/start', { phone });
+    data.phone = phone;
+    resendAt = Date.now() + 30_000;
     $('#obPhoneShow').textContent = `+91 ${phone}`;
+    $('#obDemo').hidden = !out.demoCode;
+    if (out.demoCode) $('#obDemo').innerHTML = `Prototype: no SMS is sent yet. Your code is <b>${esc(out.demoCode)}</b>.`;
+    $('#obOtp').value = '';
+    showOnboardStep('code');
     $('#obOtp').focus();
   });
-  const verify = async () => {
-    if ($('#obOtp').value.trim() !== '1234') return toast('Wrong OTP. Use 1234 in this prototype.', 'error');
-    S.profile = { ...data };
-    try {
-      await register();
-      render();
-    } catch (e) {
-      S.profile = null;
-      toast(e.message, 'error');
+
+  const verify = () => busy($('#obVerify'), async () => {
+    const code = $('#obOtp').value.replace(/\D/g, '');
+    if (code.length < 4) throw new Error('Enter the code we sent you.');
+    const out = await api('/api/auth/verify', { phone: data.phone, code });
+    S.token = out.token;
+    store.set('pillion.token', out.token);
+    if (out.needsProfile) {
+      showOnboardStep('profile');
+      $('#obName').focus();
     }
-  };
+    connect(); // returning users go straight in once the first state arrives
+  });
+
+  const saveProfile = () => busy($('#obSave'), async () => {
+    const name = $('#obName').value.trim();
+    if (name.length < 2) throw new Error('Please enter your name.');
+    if (!data.gender) throw new Error('Please select your gender. It’s used for same-gender ride matching.');
+    await api('/api/profile', { name, gender: data.gender, vibe: data.vibe });
+  });
+
+  $('#obSend').addEventListener('click', sendCode);
+  $('#obPhone').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendCode(); });
   $('#obVerify').addEventListener('click', verify);
   $('#obOtp').addEventListener('keydown', (e) => { if (e.key === 'Enter') verify(); });
+  $('#obSave').addEventListener('click', saveProfile);
+  $('#obChange').addEventListener('click', () => showOnboardStep('phone'));
+  $('#obResend').addEventListener('click', () => {
+    const wait = Math.ceil((resendAt - Date.now()) / 1000);
+    if (wait > 0) return toast(`You can resend in ${wait}s.`);
+    $('#obPhone').value = data.phone;
+    sendCode();
+  });
 }
 
 // ================================================================ install (PWA)
@@ -839,22 +887,26 @@ $('#installClose').addEventListener('click', () => {
 });
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
+  const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.register('/sw.js').catch(() => { /* app works without it */ });
+  // A new version was deployed and its service worker took over: reload once into the new code.
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded) { reloaded = true; location.reload(); }
+  });
 }
 
 // Phones suspend background apps: reconnect the live feed when we come back.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S.profile && (!S.es || S.es.readyState === EventSource.CLOSED)) {
-    register().catch(() => { /* toast on next action */ });
-  }
+  if (document.visibilityState === 'visible' && S.token && (!S.es || S.es.readyState === EventSource.CLOSED)) connect();
 });
 
 // ================================================================ boot
 
 showInstallBanner();
-
 setupOnboarding();
-if (S.profile) register().catch((e) => toast(e.message, 'error'));
+fetch('/api/config').then((r) => r.json()).then((c) => { S.config = c; }).catch(() => { /* defaults are fine */ });
+if (S.token) connect();
 render();
 setInterval(updateTimers, 1000);
 setInterval(() => { if (S.viewKey === 'request') refreshQuote(); }, 8000);

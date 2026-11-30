@@ -2,83 +2,93 @@
 
 Ride along with people who are already out riding their bikes around Bangalore. Passengers get a cheap ride (a fuel share, or free), and roamers get fuel money, company, or both. See [PRODUCT.md](PRODUCT.md) for the product idea.
 
-## Run it
+**Live at https://pillion.onrender.com**
+
+## Run it locally
 
 ```bash
+npm install
 npm start          # or: npm run dev  (restarts on file changes)
 ```
 
-Open http://localhost:3000. It needs Node 20 or newer and has no npm dependencies. Maps come from OpenStreetMap, so you need internet access.
+Open http://localhost:3000. You need Node 20 or newer. With no configuration it keeps data in memory and shows login codes on screen, so it runs with zero setup.
 
-To try it from your phone on the same Wi-Fi, open `http://<your-laptop-ip>:3000`. "Use my current location" only works on localhost or HTTPS.
+## Configuration
 
-## Permanent link (Render)
+All settings are environment variables. On Render, set them under **pillion → Environment**.
 
-**Live at https://pillion.onrender.com**
+| Variable | What it does | Default |
+|---|---|---|
+| `DATABASE_URL` | Postgres connection string. When set, people, logins, ride history and ratings survive restarts. Tables are created automatically on startup. | unset: in memory |
+| `OTP_PROVIDER` | `console` shows the login code on screen (prototype only: anyone can sign in as any number). `twilio` sends real SMS. | `console` |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VERIFY_SID` | Needed when `OTP_PROVIDER=twilio` | none |
+| `DEMO_BOTS` | `on` or `off`. Simulated riders and passengers, labelled "🤖 Demo" in the app. | `on` |
+| `NODE_ENV` | `production` hides the in-app demo-bot toggle | none |
 
-The app is deployed as a free Render web service from this repo (see [render.yaml](render.yaml)). Render pulls from the public repo URL, so after pushing to `main`, redeploy from the Render dashboard: **pillion → Manual Deploy → Deploy latest commit**.
+### Database (Supabase, free)
 
-- **Free tier sleeps after about 15 minutes idle.** The installed app still opens instantly from its cache, but connecting takes up to a minute while the server wakes.
-- **State is in memory**, so every deploy or sleep resets users, rides and ratings. People sign up again automatically when they reopen the app.
-- It's public: anyone with the link can use it. There are per-IP rate limits, but no real login yet.
+1. Create a project at [supabase.com](https://supabase.com). Choose the **Mumbai (ap-south-1)** region and save the database password.
+2. Click **Connect** at the top of the project, then copy the **Session pooler** connection string (it looks like `postgresql://postgres.xxxx:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres`). Put your password in place of `[YOUR-PASSWORD]`.
+   - Use the *Session pooler*, not the *Direct connection*. The direct connection only works over IPv6, which Render doesn't support.
+3. Set it as `DATABASE_URL` on Render and redeploy. `/healthz` should then show `"storage":"postgres"`.
 
-To set it up from scratch: push this repo to GitHub, then in Render go to **New → Blueprint**, pick the repo and click **Apply**.
+Tables: `users`, `auth_sessions` (only hashes of login tokens are stored), `rides`, `ratings` and `sos_events`. Live state (who's roaming, bike positions, open requests) intentionally stays in memory. If the server restarts mid-ride, that ride is marked `interrupted`.
+
+### Real SMS codes (Twilio Verify)
+
+1. Sign up at [twilio.com](https://www.twilio.com). The trial includes free credit, but can only text numbers you've verified in Twilio.
+2. In the Twilio console, go to **Verify → Services → Create**. Copy the Service SID (starts with `VA…`), plus your Account SID and Auth Token.
+3. Set `OTP_PROVIDER=twilio` and the three `TWILIO_*` variables on Render.
+
+Twilio Verify handles India's SMS template rules (DLT), so you don't need to register a sender ID. Expect a few rupees per verification.
+
+## Deploying
+
+Render deploys from this repo using [render.yaml](render.yaml). After pushing to `main`, redeploy from the Render dashboard: **pillion → Manual Deploy → Deploy latest commit**.
+
+- **The free tier sleeps after about 15 minutes idle.** The installed app still opens instantly from its cache, but connecting takes up to a minute while the server wakes.
+- Installed apps update themselves: the new version loads on the next launch.
 
 ## Install on your phone
 
-Pillion is a Progressive Web App: it installs to your home screen with its own icon, opens full-screen and stays signed in. Open the Render link on your phone and:
+Pillion is a Progressive Web App: it installs to your home screen with its own icon, opens full-screen and stays signed in. Open the live link on your phone and:
 - **Android (Chrome):** tap the **Install** banner, or ⋮ menu → **Install app**.
 - **iPhone (Safari):** Share → **Add to Home Screen** → Add.
 
-To test on your phone against your *laptop* instead (for example while developing), phones still need https:
-
-**Option A: HTTPS tunnel (works on Android and iPhone, on any network)**
-```bash
-brew install cloudflared                      # one time
-npm start                                     # terminal 1
-cloudflared tunnel --url http://localhost:3000   # terminal 2: prints https://<random>.trycloudflare.com
-```
-Open that https link on your phone, then:
-- **Android (Chrome):** tap the **Install** banner, or ⋮ menu → **Install app**.
-- **iPhone (Safari):** Share → **Add to Home Screen** → Add.
-
-⚠️ Anyone with the tunnel link can open the prototype while the tunnel runs, and there's no real login. Stop it with Ctrl+C when you're done.
-
-**Option B: same Wi-Fi, no tunnel (iPhone only)**
-Open `http://<laptop-ip>:3000` in Safari (the server prints the address on startup), then Share → **Add to Home Screen**. It opens full-screen, but without offline caching, and GPS "use my location" won't work over http. On Android, plain http only gives you a bookmark, not an installed app.
+To test your *laptop's* server on your phone, phones need https. Run `cloudflared tunnel --url http://localhost:3000` (install it with `brew install cloudflared`) and open the `trycloudflare.com` link it prints. Anyone with that link can reach your laptop's server while the tunnel runs.
 
 ## Try it
 
-The OTP is always **1234**. Each browser tab is a separate user.
+Sign in with any Indian mobile number. In demo mode the code is shown on screen. Returning numbers go straight in, and new numbers set up a profile (name, gender, chatty or quiet).
 
-**Solo, with demo bots (the default).** About 10 simulated roamers drift around Koramangala, Indiranagar, HSR, MG Road and other areas.
-- **As a passenger (Ride tab):** pick a pickup and drop, check the price against a bike taxi, then tap *Find a roamer*. If no real user accepts within about 7 seconds, a bot does. Watch the bike come to you, share your PIN, ride, pay (simulated) and rate.
-- **As a roamer (Roam tab):** set an area, radius, time, mode (💰 / 🤝 / ✨) and detour, then go live. Simulated passengers send requests on your route every few seconds. Accept one, ride to the pickup, enter the PIN (shown in demo mode), drop them off and rate.
+**Solo, with demo bots.** About 10 simulated roamers (🤖 Demo) drift around Koramangala, Indiranagar, HSR, MG Road and other areas.
+- **As a passenger (Ride tab):** pick a pickup and drop, then tap *Find a roamer*. If no real person accepts within about 7 seconds, a bot does. Share your PIN, ride, pay (simulated) and rate.
+- **As a roamer (Roam tab):** set an area, radius, time, mode (💰 / 🤝 / ✨) and detour, then go live. Simulated passengers send requests on your route. Accept one, enter their PIN (shown for demo passengers), drop them off and rate.
 
-**Two real people.** Open two tabs (or a normal window and an incognito one). Sign up as different people. One goes live in **Roam**, the other requests in **Ride** with the pickup inside the roamer's detour range. You can turn demo bots off from the profile menu so they don't take the request.
+**Two real people.** Use two browsers, or a normal window and a private one, signed in with different numbers. One goes live in **Roam**, the other requests in **Ride** with the pickup inside the roamer's detour range.
 
 ## What's in the prototype
 
 | Area | What it does |
 |---|---|
-| Onboarding | Name, phone, gender (for same-gender matching) and ride vibe (chatty or quiet). The OTP is a stub. |
+| Login | Phone number and a 6-digit code (expires after 5 minutes, at most 5 tries, rate-limited per number and per IP). Login tokens are random and stored only as hashes. Sign out, and delete your account from the profile. |
 | Roamer | Go live with roam area, radius, duration, mode (fuel money / company / both), max detour and gender preference. Requires bike, plate and a spare-helmet confirmation. |
-| Passenger | Pickup and drop from preset areas, a map pin or GPS. Flexibility window (10, 20 or 30 min), live quote with a bike-taxi comparison, and a count of roamers who could take the ride. |
-| Matching | A request is shown to a roamer only if the pickup is within their max detour and the drop is inside their roam area, with gender preferences respected on both sides. The first roamer to accept gets it. Humans get about 7 seconds before bots. |
+| Passenger | Pickup and drop from preset areas, a map pin or GPS. Flexibility window, a live quote with a bike-taxi comparison, and a count of roamers who could take the ride. |
+| Matching | A request is shown to a roamer only if the pickup is within their max detour and the drop is inside their roam area, with gender preferences respected on both sides. The first to accept gets it. Humans get about 7 seconds before bots. |
 | Pricing | Fuel share of ₹4/km (minimum ₹15, maximum ₹99). Free if the roamer's mode is *company*. |
-| Ride | Bike moves toward the pickup, then a PIN check, then the ride to the drop. Either side can cancel before the ride starts. If the roamer cancels, the passenger is put back in the queue. |
-| Safety | Ride PIN, shareable live-trip page (`/trip.html?id=…`), SOS modal (tel:112, flags the ride), two-way ratings. |
-| After the ride | Simulated UPI or cash payment, star rating and tags. |
+| Ride | The bike heads to the pickup, then a PIN check, then the ride to the drop. Either side can cancel before the ride starts. If the roamer cancels, the passenger is put back in the queue. |
+| Safety | Ride PIN, shareable live-trip page (`/trip.html?id=…`), SOS (tel:112, logged to the database), two-way ratings. |
 
 ## Architecture
 
-- `server.js`: plain `node:http` server. All state is in memory and is lost on restart. Clients reconnect and re-register automatically. It pushes a personalised snapshot to every client once a second over Server-Sent Events. A 1-second simulation tick moves bikes, expires requests and runs the bots.
-- `public/geo.js`: distance, pricing and place helpers shared by the server and the browser.
-- `public/app.js`: vanilla JS single-page app with a Leaflet map and a bottom-sheet UI.
-- `public/trip.html`: public live-tracking page for trip sharing.
+- `server.js`: plain `node:http` server with the API, matching, ride lifecycle and bots. It pushes a personalised snapshot to every phone once a second over Server-Sent Events.
+- `lib/store.js`: storage. Postgres when `DATABASE_URL` is set, in memory otherwise, both with the same interface.
+- `lib/otp.js`: login codes. On-screen demo codes, or Twilio Verify.
+- `public/app.js`: vanilla JS single-page app with a Leaflet map and a bottom-sheet UI. `public/geo.js` holds distance and pricing helpers shared with the server.
+- `public/sw.js` and `manifest.webmanifest`: the installable app (PWA).
 
 ## Known shortcuts (prototype only)
 
 - Distances are straight-line × 1.3, not real road routing. Bikes move in straight lines at about 10× real speed.
-- No real OTP, KYC, payments or persistence. Bike-taxi prices are rough estimates for comparison only.
-- No authentication beyond a user id held in the tab's session storage. Don't expose this server publicly.
+- Payments are simulated. There are no ID checks (KYC) yet. Bike-taxi prices are rough estimates for comparison only.
+- Live state lives in a single server's memory, so it can't run as several copies yet. Redis would be the next step for that.

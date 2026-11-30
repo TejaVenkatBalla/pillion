@@ -1,17 +1,26 @@
-// Pillion prototype server: zero dependencies, in-memory state, Server-Sent Events for live updates.
+// Pillion prototype server.
+// - Live state (who's roaming, bike positions, open requests, active rides) lives in memory and is
+//   pushed to phones every second over Server-Sent Events.
+// - Durable data (people, logins, ride history, ratings) goes through lib/store.js: Postgres when
+//   DATABASE_URL is set, in-memory otherwise.
+// - Phone login uses lib/otp.js (on-screen demo codes, or real SMS via Twilio Verify).
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { randomUUID, randomInt } from 'node:crypto';
+import { randomUUID, randomInt, randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { networkInterfaces } from 'node:os';
 import {
   PLACES, REAL_SPEED_KMH, roadKm, fuelShare, bikeTaxiEstimate,
   moveToward, randomPointNear, nearestPlace, inBangalore,
 } from './public/geo.js';
+import { createStore } from './lib/store.js';
+import { createOtp } from './lib/otp.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('./public/', import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+const CAN_TOGGLE_BOTS = !IS_PROD; // in production only the DEMO_BOTS env var controls bots
 
 const TICK_MS = 1000;
 const RIDE_STEP_KM = 0.06;          // per tick: roughly 10x real speed so demos don't drag
@@ -21,42 +30,55 @@ const BOT_START_DELAY_MS = 3000;
 const BOT_REQUEST_EVERY_MS = 12000;
 const BOT_REQUEST_FLEX_MIN = 2;
 const PRUNE_AFTER_MS = 60 * 60_000;
-const USER_IDLE_MS = 6 * 60 * 60_000;    // forget signed-out/idle people after 6h
+const USER_IDLE_MS = 6 * 60 * 60_000;    // drop idle people from the memory cache (they stay in the DB)
 const MAX_STREAMS_PER_IP = 20;
-const RATE_LIMITS = { api: [240, 60_000], register: [20, 10 * 60_000] }; // [requests, per window]
+const RATE_LIMITS = {                    // [requests, per window]
+  api: [240, 60_000],
+  otp: [10, 15 * 60_000],                // code requests per IP
+  otpPhone: [5, 15 * 60_000],            // code requests per phone number
+  verify: [20, 15 * 60_000],
+};
 
 const ACTIVE = new Set(['to_pickup', 'arrived', 'in_progress']);
 
-/** @type {Map<string, any>} */ const users = new Map();
+/** @type {Map<string, any>} */ const users = new Map();     // cache: bots + recently active people
 /** @type {Map<string, any>} */ const sessions = new Map();  // roamer userId -> live roam session
 /** @type {Map<string, any>} */ const requests = new Map();
 /** @type {Map<string, any>} */ const rides = new Map();
 /** @type {Map<string, Set<http.ServerResponse>>} */ const clients = new Map();
+const tokenCache = new Map(); // sha256(login token) -> userId
 const botPassengerIds = [];
-let demoBots = process.env.DEMO_BOTS !== 'off';
+let demoBots = (process.env.DEMO_BOTS ?? 'on') !== 'off';
 let lastBotRequestAt = 0;
+
+const store = await createStore(process.env.DATABASE_URL);
+const otp = createOtp(process.env);
 
 const now = () => Date.now();
 const clamp = (v, min, max) => Math.min(max, Math.max(min, Number(v) || min));
+const sha256 = (s) => createHash('sha256').update(String(s)).digest('hex');
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 const fail = (message, status = 400) => { throw new HttpError(status, message); };
 
+/** Fire-and-forget database write; errors are logged, never crash the live service. */
+const persist = (p) => { Promise.resolve(p).catch((e) => console.error('[db]', e.message)); };
+
 // ---------------------------------------------------------------- users
 
-function upsertUser(data) {
-  const clean = (v) => (typeof v === 'string' ? v.trim().slice(0, 60) : '');
-  let u = data.id && users.get(data.id);
-  if (!u) {
-    const id = typeof data.id === 'string' && /^[\w-]{8,64}$/.test(data.id) ? data.id : randomUUID();
-    u = { id, ratingSum: 0, ratingCount: 0, rides: 0, isBot: !!data.isBot, createdAt: now() };
-    users.set(id, u);
-  }
-  for (const k of ['name', 'phone', 'gender', 'vibe', 'bike', 'plate']) {
-    if (data[k] !== undefined) u[k] = clean(data[k]);
-  }
+function cacheUser(row) {
+  const existing = users.get(row.id);
+  if (existing) return existing;
+  const u = { ...row, lastSeen: now() };
+  users.set(u.id, u);
+  return u;
+}
+
+function makeBot({ name, gender, bike = '', plate = '', vibe }) {
+  const u = { id: randomUUID(), phone: '', name, gender, vibe, bike, plate, ratingSum: 0, ratingCount: 0, rides: 0, isBot: true, createdAt: now() };
+  users.set(u.id, u);
   return u;
 }
 
@@ -64,40 +86,42 @@ function publicUser(u) {
   if (!u) return null;
   return {
     id: u.id, name: u.name, gender: u.gender, vibe: u.vibe, bike: u.bike, plate: u.plate,
-    rides: u.rides, isBot: u.isBot,
+    rides: u.rides, isBot: !!u.isBot,
     rating: u.ratingCount ? +(u.ratingSum / u.ratingCount).toFixed(1) : null,
   };
 }
 
-function getUser(b) {
-  const u = users.get(b?.uid) || fail('Your session expired. Please sign in again.', 401);
+const saveStats = (u) => { if (u && !u.isBot) persist(store.saveStats(u)); };
+
+/** The signed-in user, attached to the request body by the HTTP handler. */
+const getUser = (b) => b._user || fail('Please sign in again.', 401);
+
+async function userFromToken(token) {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 200) return null;
+  const hash = sha256(token);
+  let uid = tokenCache.get(hash);
+  if (!uid) {
+    uid = await store.getSessionUser(hash);
+    if (!uid) return null;
+    tokenCache.set(hash, uid);
+  }
+  let u = users.get(uid);
+  if (!u) {
+    const row = await store.getUser(uid);
+    if (!row) { tokenCache.delete(hash); return null; }
+    u = cacheUser(row);
+  }
   u.lastSeen = now();
   return u;
 }
 
-// ---------------------------------------------------------------- abuse protection (it's on the public internet)
+const bearer = (req) => String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
 
-const hits = new Map(); // `${bucket}:${ip}` -> { count, resetAt }
-function rateLimit(bucket, ip) {
-  const [max, windowMs] = RATE_LIMITS[bucket];
-  const key = `${bucket}:${ip}`;
-  const t = now();
-  let h = hits.get(key);
-  if (!h || h.resetAt < t) { h = { count: 0, resetAt: t + windowMs }; hits.set(key, h); }
-  if (++h.count > max) fail('Too many requests. Slow down a little.', 429);
-}
-
-const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?';
-const streamsByIp = new Map();
-
-function pruneIdleUsers() {
-  const t = now();
-  for (const [key, h] of hits) if (h.resetAt < t) hits.delete(key);
-  for (const [id, u] of users) {
-    if (u.isBot || clients.has(id) || sessions.has(id) || t - (u.lastSeen || u.createdAt) < USER_IDLE_MS) continue;
-    if ([...rides.values()].some((r) => ACTIVE.has(r.status) && (r.passengerId === id || r.roamerId === id))) continue;
-    users.delete(id);
-  }
+function cleanPhone(raw) {
+  let p = String(raw || '').replace(/\D/g, '');
+  if (p.length === 12 && p.startsWith('91')) p = p.slice(2);
+  if (!/^[6-9]\d{9}$/.test(p)) fail('Please enter a valid 10-digit Indian mobile number.');
+  return p;
 }
 
 function place(p) {
@@ -105,6 +129,32 @@ function place(p) {
   const pt = { lat: Number(p.lat), lng: Number(p.lng) };
   const label = typeof p.label === 'string' && p.label.trim() ? p.label.trim().slice(0, 60) : `Near ${nearestPlace(pt).name}`;
   return { ...pt, label };
+}
+
+// ---------------------------------------------------------------- abuse protection
+
+const hits = new Map(); // `${bucket}:${key}` -> { count, resetAt }
+function rateLimit(bucket, key) {
+  const [max, windowMs] = RATE_LIMITS[bucket];
+  const k = `${bucket}:${key}`;
+  const t = now();
+  let h = hits.get(k);
+  if (!h || h.resetAt < t) { h = { count: 0, resetAt: t + windowMs }; hits.set(k, h); }
+  if (++h.count > max) fail('Too many attempts. Please wait a few minutes.', 429);
+}
+
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?';
+const streamsByIp = new Map();
+
+function pruneIdle() {
+  const t = now();
+  for (const [k, h] of hits) if (h.resetAt < t) hits.delete(k);
+  for (const [id, u] of users) {
+    if (u.isBot || clients.has(id) || sessions.has(id) || t - (u.lastSeen || u.createdAt) < USER_IDLE_MS) continue;
+    if ([...rides.values()].some((r) => ACTIVE.has(r.status) && (r.passengerId === id || r.roamerId === id))) continue;
+    users.delete(id);
+    for (const [h, uid] of tokenCache) if (uid === id) tokenCache.delete(h);
+  }
 }
 
 // ---------------------------------------------------------------- lookups
@@ -157,7 +207,22 @@ function offersFor(s) {
 
 const countFitting = (r) => [...sessions.values()].filter((s) => fits(s, r)).length;
 
-// ---------------------------------------------------------------- lifecycle
+// ---------------------------------------------------------------- ride lifecycle
+
+function saveRide(ride) {
+  const p = users.get(ride.passengerId);
+  const r = users.get(ride.roamerId);
+  persist(store.saveRide({
+    id: ride.id,
+    passengerId: p && !p.isBot ? ride.passengerId : null,
+    roamerId: r && !r.isBot ? ride.roamerId : null,
+    botName: p?.isBot ? p.name : r?.isBot ? r.name : null,
+    status: ride.status, mode: ride.mode, fare: ride.fare, distanceKm: ride.distanceKm,
+    pickup: ride.pickup, drop: ride.drop, paid: ride.paid,
+    cancelledBy: ride.cancelledBy && !users.get(ride.cancelledBy)?.isBot ? ride.cancelledBy : null,
+    createdAt: ride.createdAt, startedAt: ride.startedAt, endedAt: ride.endedAt,
+  }));
+}
 
 function createRequest(passengerId, pickup, drop, flexMin, genderPref, isBot = false) {
   const distanceKm = +roadKm(pickup, drop).toFixed(1);
@@ -181,13 +246,14 @@ function acceptRequest(s, r) {
     fare: s.mode === 'company' ? 0 : r.fare, mode: s.mode,
     pickup: r.pickup, drop: r.drop, distanceKm: r.distanceKm,
     createdAt: now(), arrivedAt: null, startedAt: null, endedAt: null,
-    paid: null, ratings: {}, closed: {}, sos: [],
+    paid: null, ratings: {}, closed: {}, sos: [], cancelledBy: null,
   };
   rides.set(ride.id, ride);
   r.status = 'matched';
   r.rideId = ride.id;
   s.rideId = ride.id;
   toast(r.passengerId, `${users.get(s.userId).name} is coming to pick you up!`);
+  saveRide(ride);
   return ride;
 }
 
@@ -195,13 +261,26 @@ function startRide(ride) {
   ride.status = 'in_progress';
   ride.startedAt = now();
   toast(ride.passengerId, 'Ride started. Enjoy! 🏍️');
+  saveRide(ride);
 }
 
 function rate(ride, uid, stars, tags = []) {
   if (stars > 0 && !ride.ratings[uid]) {
     ride.ratings[uid] = { stars, tags };
-    const other = users.get(uid === ride.passengerId ? ride.roamerId : ride.passengerId);
-    if (other) { other.ratingSum += stars; other.ratingCount += 1; }
+    const otherId = uid === ride.passengerId ? ride.roamerId : ride.passengerId;
+    const other = users.get(otherId);
+    if (other) {
+      other.ratingSum += stars;
+      other.ratingCount += 1;
+      saveStats(other);
+    }
+    const rater = users.get(uid);
+    persist(store.saveRating({
+      rideId: ride.id,
+      raterId: rater && !rater.isBot ? uid : null,
+      rateeId: other && !other.isBot ? otherId : null,
+      stars, tags,
+    }));
   }
   ride.closed[uid] = true;
 }
@@ -215,18 +294,17 @@ function finishRide(ride) {
   if (req) req.status = 'completed';
   for (const id of [ride.passengerId, ride.roamerId]) {
     const u = users.get(id);
-    if (u) u.rides += 1;
+    if (u) { u.rides += 1; saveStats(u); }
   }
   // Simulated users settle their side immediately.
   const passenger = users.get(ride.passengerId);
   const roamer = users.get(ride.roamerId);
-  if (passenger?.isBot) {
-    if (ride.fare > 0) {
-      ride.paid = 'upi';
-      toast(ride.roamerId, `${passenger.name} paid ₹${ride.fare} via UPI`);
-    }
-    rate(ride, passenger.id, Math.random() < 0.25 ? 4 : 5);
+  if (passenger?.isBot && ride.fare > 0) {
+    ride.paid = 'upi';
+    toast(ride.roamerId, `${passenger.name} paid ₹${ride.fare} via UPI`);
   }
+  saveRide(ride);
+  if (passenger?.isBot) rate(ride, passenger.id, Math.random() < 0.25 ? 4 : 5);
   if (roamer?.isBot) rate(ride, roamer.id, 5);
 }
 
@@ -235,6 +313,7 @@ function cancelRide(ride, byUid) {
   ride.cancelledBy = byUid;
   ride.closed[ride.passengerId] = true;
   ride.closed[ride.roamerId] = true;
+  saveRide(ride);
   const s = sessions.get(ride.roamerId);
   if (s) s.rideId = null;
   const req = requests.get(ride.requestId);
@@ -245,10 +324,10 @@ function cancelRide(ride, byUid) {
     req.rideId = null;
     req.declinedBy.add(byUid);
     req.expiresAt = now() + req.flexMin * 60_000;
-    toast(ride.passengerId, `${users.get(byUid).name} had to cancel. Finding you another roamer…`);
+    toast(ride.passengerId, `${users.get(byUid)?.name || 'Your roamer'} had to cancel. Finding you another roamer…`);
   } else {
     req.status = 'cancelled';
-    toast(ride.roamerId, `${users.get(byUid).name} cancelled the ride.`);
+    toast(ride.roamerId, `${users.get(byUid)?.name || 'The passenger'} cancelled the ride.`);
   }
 }
 
@@ -276,7 +355,7 @@ function seedRating(u) {
 
 function seedBots() {
   for (const [name, gender, bike, plate, area, mode, vibe] of BOT_ROAMERS) {
-    const u = upsertUser({ name, gender, bike, plate, vibe, phone: '', isBot: true });
+    const u = makeBot({ name, gender, bike, plate, vibe });
     seedRating(u);
     const pl = PLACES.find((p) => p.name === area);
     const center = { lat: pl.lat, lng: pl.lng, label: pl.name };
@@ -289,7 +368,7 @@ function seedBots() {
     });
   }
   for (const [name, gender] of BOT_PASSENGERS) {
-    const u = upsertUser({ name, gender, vibe: Math.random() < 0.6 ? 'chatty' : 'quiet', phone: '', isBot: true });
+    const u = makeBot({ name, gender, vibe: Math.random() < 0.6 ? 'chatty' : 'quiet' });
     seedRating(u);
     botPassengerIds.push(u.id);
   }
@@ -321,6 +400,7 @@ function botsRequest(t) {
     const pending = [...requests.values()].filter((r) => r.isBot && fits(s, r)).length;
     if (pending >= 2) continue;
     const roamer = users.get(s.userId);
+    if (!roamer) continue;
     const pool = botPassengerIds.filter((id) => !busy.has(id) && (s.genderPref !== 'same' || users.get(id).gender === roamer.gender));
     if (!pool.length) continue;
     const pid = pool[randomInt(pool.length)];
@@ -372,10 +452,11 @@ function tick() {
       if (m.arrived) {
         ride.status = 'arrived';
         ride.arrivedAt = t;
-        toast(ride.passengerId, `${users.get(ride.roamerId).name} has arrived at your pickup`);
+        toast(ride.passengerId, `${users.get(ride.roamerId)?.name} has arrived at your pickup`);
+        saveRide(ride);
       }
     } else if (ride.status === 'arrived') {
-      if (users.get(ride.roamerId).isBot && t - ride.arrivedAt > BOT_START_DELAY_MS) startRide(ride);
+      if (users.get(ride.roamerId)?.isBot && t - ride.arrivedAt > BOT_START_DELAY_MS) startRide(ride);
     } else if (ride.status === 'in_progress') {
       const m = moveToward(s.pos, ride.drop, RIDE_STEP_KM);
       s.pos = m.pos;
@@ -410,7 +491,8 @@ function rideView(ride, uid) {
     etaMin: remainingKm == null ? null : Math.max(1, Math.round((remainingKm / REAL_SPEED_KMH) * 60)),
     otp: role === 'passenger' ? ride.otp : undefined,
     demoOtp: role === 'roamer' && other?.isBot ? ride.otp : undefined,
-    other: publicUser(other), paid: ride.paid, rated: !!ride.ratings[uid],
+    other: publicUser(other) || { name: 'Deleted user', rides: 0 },
+    paid: ride.paid, rated: !!ride.ratings[uid],
   };
 }
 
@@ -451,68 +533,131 @@ function write(uid, event, data) {
 const toast = (uid, msg) => write(uid, 'toast', { msg });
 
 function broadcast() {
-  for (const uid of clients.keys()) write(uid, 'state', snapshot(uid));
+  for (const uid of clients.keys()) if (users.has(uid)) write(uid, 'state', snapshot(uid));
 }
 
-function openStream(uid, req, res) {
+function kickStreams(uid) {
+  for (const res of clients.get(uid) || []) { res.write('event: unknown\ndata: {}\n\n'); res.end(); }
+  clients.delete(uid);
+}
+
+async function openStream(token, req, res) {
   const ip = clientIp(req);
   if ((streamsByIp.get(ip) || 0) >= MAX_STREAMS_PER_IP) fail('Too many open connections.', 429);
+  const u = await userFromToken(token);
   res.writeHead(200, {
     'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive',
     'x-accel-buffering': 'no', // don't let hosting proxies buffer the live feed
   });
-  if (!users.has(uid)) {
+  if (!u) {
     res.write('event: unknown\ndata: {}\n\n');
     return res.end();
   }
-  users.get(uid).lastSeen = now();
   streamsByIp.set(ip, (streamsByIp.get(ip) || 0) + 1);
   res.write('retry: 2000\n\n');
-  if (!clients.has(uid)) clients.set(uid, new Set());
-  clients.get(uid).add(res);
-  write(uid, 'state', snapshot(uid));
+  if (!clients.has(u.id)) clients.set(u.id, new Set());
+  clients.get(u.id).add(res);
+  write(u.id, 'state', snapshot(u.id));
   req.on('close', () => {
-    const set = clients.get(uid);
+    const set = clients.get(u.id);
     set?.delete(res);
-    if (set && !set.size) clients.delete(uid);
+    if (set && !set.size) clients.delete(u.id);
     const n = (streamsByIp.get(ip) || 1) - 1;
     if (n > 0) streamsByIp.set(ip, n); else streamsByIp.delete(ip);
-    const u = users.get(uid);
-    if (u) u.lastSeen = now();
+    u.lastSeen = now();
   });
 }
 
 // ---------------------------------------------------------------- API
 
-const routes = {
-  'GET /healthz': () => ({ ok: true, users: users.size, live: sessions.size }),
+/** Routes anyone can call without being signed in. */
+const PUBLIC = new Set(['GET /healthz', 'GET /api/config', 'POST /api/register', 'POST /api/auth/start', 'POST /api/auth/verify', 'GET /api/trip']);
+/** Routes a signed-in user may call before finishing their profile. */
+const PRE_PROFILE = new Set(['POST /api/profile', 'POST /api/auth/logout', 'POST /api/account/delete']);
 
-  'POST /api/register': (b) => {
-    const name = String(b.name || '').trim();
-    const phone = String(b.phone || '').replace(/\D/g, '');
+const routes = {
+  'GET /healthz': async () => ({ ok: true, storage: store.kind, otp: otp.name, live: sessions.size, ...(await store.counts()) }),
+
+  'GET /api/config': () => ({ otpDemo: otp.demo, demoBots, canToggleBots: CAN_TOGGLE_BOTS }),
+
+  // Old cached app versions (before real login) call this; tell them to reload into the new version.
+  'POST /api/register': () => fail('Pillion has been updated. Close and reopen the app to sign in.', 410),
+
+  // ---- auth
+  'POST /api/auth/start': async (b, { ip }) => {
+    const phone = cleanPhone(b.phone);
+    rateLimit('otp', ip);
+    rateLimit('otpPhone', phone);
+    const r = await otp.send(phone);
+    if (r.error) fail(r.error, 502);
+    return { ok: true, demoCode: otp.demo ? r.demoCode : undefined };
+  },
+
+  'POST /api/auth/verify': async (b, { ip }) => {
+    rateLimit('verify', ip);
+    const phone = cleanPhone(b.phone);
+    const code = String(b.code || '').replace(/\D/g, '');
+    if (code.length < 4) fail('Enter the code we sent you.');
+    if (!(await otp.check(phone, code))) fail('That code is wrong or has expired.');
+    const row = (await store.findUserByPhone(phone)) || (await store.createUser({ id: randomUUID(), phone }));
+    const token = randomBytes(32).toString('base64url');
+    await store.createSession(sha256(token), row.id);
+    const u = cacheUser(row);
+    return { token, needsProfile: !u.name };
+  },
+
+  'POST /api/auth/logout': async (_b, { req }) => {
+    const hash = sha256(bearer(req));
+    tokenCache.delete(hash);
+    await store.deleteSession(hash);
+    return { ok: true };
+  },
+
+  'POST /api/profile': async (b) => {
+    const u = getUser(b);
+    const name = String(b.name || '').trim().slice(0, 40);
     if (name.length < 2) fail('Please enter your name.');
-    if (phone.length !== 10) fail('Please enter a 10-digit mobile number.');
     if (!['M', 'F', 'O'].includes(b.gender)) fail('Please select your gender.');
-    const u = upsertUser({ ...b, name, phone, isBot: false });
+    Object.assign(u, { name, gender: b.gender, vibe: b.vibe === 'quiet' ? 'quiet' : 'chatty' });
+    await store.saveProfile(u);
     return { user: publicUser(u) };
+  },
+
+  'POST /api/account/delete': async (b) => {
+    const u = getUser(b);
+    if (activeRideOf(u.id)) fail('Finish or cancel your current ride first.');
+    if (sessions.get(u.id)?.rideId) fail('Finish your current ride first.');
+    sessions.delete(u.id);
+    const r = openRequestOf(u.id);
+    if (r) r.status = 'cancelled';
+    await store.deleteUser(u.id);
+    for (const [h, uid] of tokenCache) if (uid === u.id) tokenCache.delete(h);
+    kickStreams(u.id);
+    users.delete(u.id);
+    return { ok: true };
   },
 
   'POST /api/demo': (b) => {
     getUser(b);
+    if (!CAN_TOGGLE_BOTS) fail('Demo bots are controlled by the server configuration.', 403);
     demoBots = !!b.bots;
     return { demoBots };
   },
 
+  // ---- roaming
   'POST /api/roam/start': (b) => {
     const u = getUser(b);
     if (openRequestOf(u.id)) fail('Cancel your ride request before going live.');
     if (activeRideOf(u.id)) fail('Finish your current ride first.');
     const center = place(b.center) || fail('Pick a roam area in Bangalore.');
-    const bike = String(b.bike || '').trim();
-    const plate = String(b.plate || '').trim().toUpperCase();
+    const bike = String(b.bike || '').trim().slice(0, 40);
+    const plate = String(b.plate || '').trim().toUpperCase().slice(0, 16);
     if (!bike || plate.length < 6) fail('Add your bike model and number plate so passengers can find you.');
     if (!b.spareHelmet) fail('Carry a spare helmet for your pillion. Helmets are mandatory for pillion riders in Karnataka.');
-    upsertUser({ id: u.id, bike, plate });
+    if (u.bike !== bike || u.plate !== plate) {
+      Object.assign(u, { bike, plate });
+      persist(store.saveProfile(u));
+    }
     sessions.set(u.id, {
       userId: u.id, center, centerLabel: center.label,
       radiusKm: clamp(b.radiusKm, 2, 10),
@@ -533,6 +678,7 @@ const routes = {
     return { ok: true };
   },
 
+  // ---- booking
   'POST /api/quote': (b) => {
     const u = getUser(b);
     const pickup = place(b.pickup) || fail('Pick a pickup point in Bangalore.');
@@ -577,6 +723,7 @@ const routes = {
     return { ok: true };
   },
 
+  // ---- the ride
   'POST /api/ride/verify': (b) => {
     const u = getUser(b);
     const ride = activeRideOf(u.id);
@@ -600,6 +747,7 @@ const routes = {
     if (!ride || ride.passengerId !== u.id || ride.status !== 'completed') fail('Nothing to pay for.');
     if (!['upi', 'cash'].includes(b.method)) fail('Choose UPI or cash.');
     ride.paid = b.method;
+    saveRide(ride);
     toast(ride.roamerId, `${u.name} paid ₹${ride.fare} via ${b.method === 'upi' ? 'UPI' : 'cash'}`);
     return { ok: true };
   },
@@ -618,18 +766,19 @@ const routes = {
     const u = getUser(b);
     const ride = visibleRideOf(u.id) || fail('No ride found.');
     ride.sos.push({ by: u.id, at: now() });
-    console.warn(`[SOS] ride ${ride.id} raised by ${u.name} (${u.phone})`);
+    persist(store.saveSos(ride.id, u.id));
+    console.warn(`[SOS] ride ${ride.id} raised by ${u.name} (+91 ${u.phone})`);
     return { ok: true };
   },
 
-  'GET /api/trip': (_b, q) => {
-    const ride = rides.get(q.get('id')) || fail('Trip not found.', 404);
+  'GET /api/trip': (_b, { query }) => {
+    const ride = rides.get(query.get('id')) || fail('Trip not found.', 404);
     const roamer = users.get(ride.roamerId);
     return {
       status: ride.status, pickup: ride.pickup, drop: ride.drop,
       roamerPos: sessions.get(ride.roamerId)?.pos ?? null,
-      roamer: { name: roamer.name, bike: roamer.bike, plate: roamer.plate },
-      passenger: { name: users.get(ride.passengerId).name },
+      roamer: { name: roamer?.name || 'Rider', bike: roamer?.bike || '', plate: roamer?.plate || '' },
+      passenger: { name: users.get(ride.passengerId)?.name || 'Passenger' },
       startedAt: ride.startedAt, endedAt: ride.endedAt,
     };
   },
@@ -650,7 +799,9 @@ async function readBody(req) {
     if (data.length > 100_000) fail('Request too large.', 413);
   }
   if (!data) return {};
-  try { return JSON.parse(data); } catch { return fail('Invalid JSON.'); }
+  let body;
+  try { body = JSON.parse(data); } catch { fail('Invalid JSON.'); }
+  return body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 }
 
 function sendJson(res, status, obj) {
@@ -671,14 +822,19 @@ async function serveStatic(pathname, res) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
-    if (req.method === 'GET' && url.pathname === '/api/events') return openStream(url.searchParams.get('uid'), req, res);
-    const route = routes[`${req.method} ${url.pathname}`];
+    if (req.method === 'GET' && url.pathname === '/api/events') return await openStream(url.searchParams.get('token'), req, res);
+    const key = `${req.method} ${url.pathname}`;
+    const route = routes[key];
     if (route) {
       const ip = clientIp(req);
       rateLimit('api', ip);
-      if (url.pathname === '/api/register') rateLimit('register', ip);
       const body = req.method === 'POST' ? await readBody(req) : {};
-      const out = await route(body, url.searchParams);
+      delete body._user;
+      if (!PUBLIC.has(key)) {
+        body._user = (await userFromToken(bearer(req))) || fail('Please sign in again.', 401);
+        if (!body._user.name && !PRE_PROFILE.has(key)) fail('Please finish setting up your profile first.', 403);
+      }
+      const out = await route(body, { ip, req, query: url.searchParams });
       if (req.method === 'POST') broadcast();
       return sendJson(res, 200, out);
     }
@@ -692,12 +848,18 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------- boot
+
+const interrupted = await store.interruptActiveRides();
+if (interrupted) console.log(`Marked ${interrupted} ride(s) interrupted by the restart.`);
 seedBots();
 setInterval(tick, TICK_MS);
-setInterval(pruneIdleUsers, 10 * 60_000);
+setInterval(pruneIdle, 10 * 60_000);
 server.listen(PORT, () => {
-  console.log(`Pillion prototype running → http://localhost:${PORT}  (demo bots: ${demoBots ? 'on' : 'off'})`);
+  console.log(`Pillion running → http://localhost:${PORT}`);
+  console.log(`  storage: ${store.kind}${store.kind === 'memory' ? ' (set DATABASE_URL to keep data)' : ''}`);
+  console.log(`  login codes: ${otp.name}${otp.demo ? ' (shown on screen; set OTP_PROVIDER=twilio for real SMS)' : ''}`);
+  console.log(`  demo bots: ${demoBots ? 'on' : 'off'}${CAN_TOGGLE_BOTS ? ' (toggle in the app profile)' : ''}`);
   const lan = Object.values(networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal);
   for (const i of lan) console.log(`  on your phone (same Wi-Fi): http://${i.address}:${PORT}`);
-  console.log('  To install as an app, phones need https. See README → "Install on your phone".');
 });

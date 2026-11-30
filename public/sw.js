@@ -3,7 +3,7 @@
 // (the free host can take ~a minute to wake, and the app shouldn't hang on a blank screen meanwhile;
 // updates show up on the next launch). Versioned CDN assets cache-first, map tiles cached as you
 // browse, and /api (live data) is never cached.
-const VERSION = 'pillion-v2';
+const VERSION = 'pillion-v3';
 const SHELL = [
   '/', '/index.html', '/app.js', '/geo.js', '/styles.css', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png',
