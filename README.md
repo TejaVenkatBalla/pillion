@@ -12,11 +12,23 @@ Open http://localhost:3000. It needs Node 20 or newer and has no npm dependencie
 
 To try it from your phone on the same Wi-Fi, open `http://<your-laptop-ip>:3000`. "Use my current location" only works on localhost or HTTPS.
 
+## Permanent link (Render)
+
+The app is deployed as a free Render web service from this repo (see [render.yaml](render.yaml)). Every push to `main` redeploys automatically.
+
+- **Free tier sleeps after about 15 minutes idle.** The installed app still opens instantly from its cache, but connecting takes up to a minute while the server wakes.
+- **State is in memory**, so every deploy or sleep resets users, rides and ratings. People sign up again automatically when they reopen the app.
+- It's public: anyone with the link can use it. There are per-IP rate limits, but no real login yet.
+
+To set it up from scratch: push this repo to GitHub, then in Render go to **New → Blueprint**, pick the repo and click **Apply**.
+
 ## Install on your phone
 
-Pillion is a Progressive Web App: it installs to your home screen with its own icon, opens full-screen and stays signed in. Your laptop has to be running the server.
+Pillion is a Progressive Web App: it installs to your home screen with its own icon, opens full-screen and stays signed in. Open the Render link on your phone and:
+- **Android (Chrome):** tap the **Install** banner, or ⋮ menu → **Install app**.
+- **iPhone (Safari):** Share → **Add to Home Screen** → Add.
 
-Phones only allow a full install over **https**, so you have two options:
+To test on your phone against your *laptop* instead (for example while developing), phones still need https:
 
 **Option A: HTTPS tunnel (works on Android and iPhone, on any network)**
 ```bash
