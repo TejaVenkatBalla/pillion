@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ff6a13">
+  <meta name="description" content="Ride along with people already riding around the city.">
+  <title>Pillion</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Pillion">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="signed-out">
+  <div id="map"></div>
+  <div class="crosshair" aria-hidden="true"><div class="pin area"></div></div>
+
+  <header class="topbar">
+    <div class="brand">🏍️ <b>Pillion</b></div>
+    <div class="seg" role="tablist" aria-label="Mode">
+      <button role="tab" data-role="ride">Ride</button>
+      <button role="tab" data-role="roam">Roam</button>
+    </div>
+    <button class="avatar-btn" id="profileBtn" aria-label="Profile">?</button>
+  </header>
+
+  <div class="install-banner" id="installBanner" hidden>
+    <span class="install-icon"><img src="/icons/icon-192.png" alt=""></span>
+    <div class="grow"><b>Install Pillion</b><div class="small muted" id="installText">Add it to your home screen for a full-screen app.</div></div>
+    <button class="btn primary sm" id="installBtn">Install</button>
+    <button class="install-close" id="installClose" aria-label="Dismiss">✕</button>
+  </div>
+
+  <section class="sheet" id="sheet" aria-live="polite"></section>
+
+  <!-- Onboarding -->
+  <section class="onboard" id="onboard">
+    <div class="onboard-inner">
+      <div class="brand-big">🏍️</div>
+      <h1>Pillion</h1>
+      <p class="tagline">Ride along with people already riding around the city.<br>Cheap rides for you, fuel money or company for them.</p>
+
+      <div id="obStep1">
+        <label class="lbl" for="obName">Your name</label>
+        <input class="input" id="obName" autocomplete="given-name" placeholder="e.g. Teja">
+        <label class="lbl" for="obPhone">Mobile number</label>
+        <div class="phone"><span>+91</span><input class="input" id="obPhone" inputmode="numeric" maxlength="10" placeholder="98765 43210"></div>
+        <label class="lbl">Gender <span class="muted">(for same-gender rides)</span></label>
+        <div class="chips">
+          <button class="chip" data-ob="gender" data-val="F">Woman</button>
+          <button class="chip" data-ob="gender" data-val="M">Man</button>
+          <button class="chip" data-ob="gender" data-val="O">Other</button>
+        </div>
+        <label class="lbl">On a ride, you're usually…</label>
+        <div class="chips">
+          <button class="chip on" data-ob="vibe" data-val="chatty">💬 Chatty</button>
+          <button class="chip" data-ob="vibe" data-val="quiet">🎧 Quiet</button>
+        </div>
+        <button class="btn primary block" id="obNext">Continue</button>
+      </div>
+
+      <div id="obStep2" hidden>
+        <p>Enter the OTP sent to <b id="obPhoneShow"></b></p>
+        <input class="input pin-input" id="obOtp" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="one-time-code">
+        <p class="note">Prototype: no SMS is sent. Use <b>1234</b>.</p>
+        <button class="btn primary block" id="obVerify">Verify &amp; start</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="modal" id="modal" hidden><div class="modal-card" id="modalCard"></div></div>
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

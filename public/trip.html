@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Live Trip · Pillion</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏍️</text></svg>">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="map"></div>
+  <header class="topbar"><div class="brand">🏍️ <b>Pillion</b> <span class="muted small">· live trip</span></div></header>
+  <section class="sheet" id="sheet"><p class="muted">Loading trip…</p></section>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module">
+    /* global L */
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const id = new URLSearchParams(location.search).get('id');
+    const sheet = document.getElementById('sheet');
+    const map = L.map('map', { zoomControl: false }).setView([12.955, 77.62], 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    }).addTo(map);
+    const icon = (cls, html = '') => L.divIcon({ className: 'mk', html: `<div class="${cls}">${html}</div>`, iconSize: [0, 0] });
+    const STATUS = {
+      to_pickup: 'Rider is heading to the pickup',
+      arrived: 'Rider has reached the pickup',
+      in_progress: 'Ride in progress',
+      completed: 'Ride completed safely ✓',
+      cancelled: 'Ride was cancelled',
+    };
+    let bike; let fitted = false;
+
+    async function load() {
+      try {
+        const res = await fetch(`/api/trip?id=${encodeURIComponent(id || '')}`);
+        const t = await res.json();
+        if (!res.ok) throw new Error(t.error);
+        sheet.innerHTML = `<h2>${esc(STATUS[t.status] || t.status)}</h2>
+          <p class="sub">${esc(t.passenger.name)} is riding with ${esc(t.roamer.name)}</p>
+          <div class="person"><div class="avatar">${esc(t.roamer.name[0])}</div>
+            <div class="grow"><b>${esc(t.roamer.name)}</b><div class="small muted">${esc(t.roamer.bike)} · <span class="plate">${esc(t.roamer.plate)}</span></div></div></div>
+          <div class="route"><div class="stop"><span class="dot green"></span>${esc(t.pickup.label)}</div>
+            <div class="stop"><span class="dot red"></span>${esc(t.drop.label)}</div></div>
+          <p class="note">This page updates live. In an emergency call <a href="tel:112">112</a>.</p>`;
+        if (!fitted) {
+          L.marker([t.pickup.lat, t.pickup.lng], { icon: icon('pin pick'), interactive: false }).addTo(map);
+          L.marker([t.drop.lat, t.drop.lng], { icon: icon('pin drop'), interactive: false }).addTo(map);
+          L.polyline([[t.pickup.lat, t.pickup.lng], [t.drop.lat, t.drop.lng]], { className: 'route-line', interactive: false }).addTo(map);
+          map.fitBounds([[t.pickup.lat, t.pickup.lng], [t.drop.lat, t.drop.lng]], { paddingTopLeft: [30, 90], paddingBottomRight: [30, sheet.offsetHeight + 30] });
+          fitted = true;
+        }
+        if (t.roamerPos) {
+          if (bike) bike.setLatLng([t.roamerPos.lat, t.roamerPos.lng]);
+          else bike = L.marker([t.roamerPos.lat, t.roamerPos.lng], { icon: icon('bike me', '🏍️'), interactive: false }).addTo(map);
+        }
+        if (t.status === 'completed' || t.status === 'cancelled') return;
+      } catch (e) {
+        sheet.innerHTML = `<h2>Trip not found</h2><p class="sub">${esc(e.message || 'This link may have expired.')}</p>`;
+        return;
+      }
+      setTimeout(load, 2000);
+    }
+    load();
+  </script>
+</body>
+</html>

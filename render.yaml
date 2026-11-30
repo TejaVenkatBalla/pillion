@@ -1,0 +1,14 @@
+# Render Blueprint: one free web service. Render sets PORT; server.js already reads it.
+services:
+  - type: web
+    name: pillion
+    runtime: node
+    plan: free
+    region: singapore        # closest Render region to Bangalore
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    autoDeploy: true         # every push to main redeploys
+    envVars:
+      - key: NODE_VERSION
+        value: "22"

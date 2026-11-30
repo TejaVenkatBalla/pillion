@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Full-bleed background so the same art works as a maskable icon; artwork stays inside the central safe zone. -->
+  <rect width="512" height="512" fill="#ff6a13"/>
+  <g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+    <!-- wheels -->
+    <circle cx="170" cy="318" r="52" stroke-width="22"/>
+    <circle cx="342" cy="318" r="52" stroke-width="22"/>
+    <!-- frame -->
+    <path d="M170 318 L228 228 H300 L342 318" stroke-width="22"/>
+    <path d="M228 228 L262 318 H170" stroke-width="22"/>
+    <!-- handlebar + seat -->
+    <path d="M300 228 L286 188 H318" stroke-width="22"/>
+    <path d="M206 206 H252" stroke-width="22"/>
+  </g>
+  <!-- two riders: driver + pillion -->
+  <circle cx="246" cy="150" r="20" fill="#fff"/>
+  <circle cx="204" cy="164" r="17" fill="#fff" opacity="0.85"/>
+</svg>
